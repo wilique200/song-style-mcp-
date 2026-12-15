@@ -16,7 +16,6 @@ import re
 
 from .analysis import resolve_source
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 INLINE_LIMIT_MB = 18
 
 PROMPT = """You are a music analyst helping a producer recreate a *style* (not a song).
@@ -60,16 +59,65 @@ def listen(source: str, focus: str = "") -> dict:
             os.unlink(path)
 
     prompt = PROMPT + (f"\nExtra focus from the user: {focus}" if focus else "")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    headers = {"x-goog-api-key": key}  # header, not ?key=, so the secret never appears in URLs or error logs
+    try:
+        model = _pick_model(key)
+        r = _generate(model, headers, prompt, mime, data)
+        if r.status_code == 404 and not os.environ.get("GEMINI_MODEL"):
+            model = _pick_model(key, refresh=True)
+            r = _generate(model, headers, prompt, mime, data)
+        if r.status_code != 200:
+            return {"available": False, "reason": f"Gemini returned HTTP {r.status_code} for model '{model}': {r.text[:300]}"}
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    except Exception as e:  # never leak URLs/keys in the message
+        return {"available": False, "reason": f"Gemini call failed: {type(e).__name__}"}
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    try:
+        return {"available": True, "model": model, "notes": json.loads(text)}
+    except json.JSONDecodeError:
+        return {"available": True, "model": model, "notes_raw": text}
+
+
+_MODEL_CACHE: dict[str, str] = {}
+
+
+def _generate(model: str, headers: dict, prompt: str, mime: str, data: str):
+    import httpx
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {
         "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": mime, "data": data}}]}],
         "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
     }
-    r = httpx.post(url, params={"key": key}, json=body, timeout=180)
+    return httpx.post(url, headers=headers, json=body, timeout=180)
+
+
+def pick_from_listing(models: list[dict]) -> str | None:
+    """Choose the newest 'flash' Gemini model that supports generateContent (models change; names get retired)."""
+    ok = []
+    for m in models:
+        name = m.get("name", "").removeprefix("models/")
+        if not name.startswith("gemini-") or "generateContent" not in m.get("supportedGenerationMethods", []):
+            continue
+        if any(bad in name for bad in ("lite", "image", "tts", "embedding", "live", "thinking", "robotics", "computer", "learnlm")):
+            continue
+        ok.append(name)
+    flash = sorted((n for n in ok if "flash" in n), reverse=True)
+    pro = sorted((n for n in ok if "pro" in n), reverse=True)
+    return (flash or pro or sorted(ok, reverse=True) or [None])[0]
+
+
+def _pick_model(key: str, refresh: bool = False) -> str:
+    import httpx
+
+    if os.environ.get("GEMINI_MODEL"):
+        return os.environ["GEMINI_MODEL"]
+    if _MODEL_CACHE.get("m") and not refresh:
+        return _MODEL_CACHE["m"]
+    r = httpx.get("https://generativelanguage.googleapis.com/v1beta/models", params={"pageSize": 200}, headers={"x-goog-api-key": key}, timeout=30)
     r.raise_for_status()
-    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-    try:
-        return {"available": True, "model": GEMINI_MODEL, "notes": json.loads(text)}
-    except json.JSONDecodeError:
-        return {"available": True, "model": GEMINI_MODEL, "notes_raw": text}
+    m = pick_from_listing(r.json().get("models", []))
+    if not m:
+        raise RuntimeError("no usable Gemini model found for this key")
+    _MODEL_CACHE["m"] = m
+    return m
