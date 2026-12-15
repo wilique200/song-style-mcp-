@@ -1,10 +1,8 @@
 mcp>=1.2
-librosa>=0.10
 numpy
 scipy
-soundfile
-httpx
 matplotlib
+httpx
 python-multipart
 uvicorn
 starlette

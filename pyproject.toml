@@ -3,7 +3,7 @@ name = "song-style-mcp"
 version = "0.1.0"
 description = "MCP server that analyses songs, extracts a style profile, and builds prompts for similar songs"
 requires-python = ">=3.10"
-dependencies = ["mcp>=1.2", "librosa>=0.10", "numpy", "scipy", "soundfile", "httpx"]
+dependencies = ["mcp>=1.2", "numpy", "scipy", "matplotlib", "httpx"]
 
 [project.scripts]
 song-style-mcp = "song_style_mcp.server:main"

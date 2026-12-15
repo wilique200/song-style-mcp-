@@ -33,7 +33,7 @@ Prompts never contain artist names or lyrics: profiles hold style attributes onl
 
 ## Install
 ```bash
-pip install -e .          # needs Python 3.10+ and ffmpeg for mp3/m4a
+pip install -e .          # needs Python 3.10+ and ffmpeg (for mp3/m4a decoding)
 ```
 
 **Claude Code**
