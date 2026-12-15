@@ -1,6 +1,6 @@
 """Signal-level audio analysis: turns a song into measurable features.
 
-Everything here is deterministic DSP (librosa). It measures tempo, key, harmony,
+Everything here is deterministic DSP (numpy/scipy, see dsp.py). It measures tempo, key, harmony,
 structure, loudness and timbre. It cannot name instruments or genres reliably;
 that is what the optional `listen` step (an audio-capable model) adds.
 """
@@ -14,8 +14,8 @@ from pathlib import Path
 import numpy as np
 
 MAX_DOWNLOAD_MB = 60
-ANALYSIS_SR = 22050
-MAX_ANALYSIS_SECONDS = 360  # cap work on very long files
+ANALYSIS_SR = 16000
+MAX_ANALYSIS_SECONDS = 300  # cap work on very long files
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
@@ -167,28 +167,32 @@ def _time_signature(onset_env: np.ndarray, beat_frames: np.ndarray) -> dict:
     return {"guess": guess, "confidence": "medium" if abs(s3 - s4) > 0.15 else "low", "score_3": round(s3, 2), "score_4": round(s4, 2)}
 
 
-def _sections(y, sr, chroma, beat_frames, duration: float, rms_db_frames: np.ndarray, hop: int) -> list[dict]:
-    import librosa
+def _sections(mfcc, chroma, beats, duration: float, rms_db: np.ndarray, hop: int, sr: int) -> list[dict]:
+    from . import dsp
 
-    if len(beat_frames) < 16 or duration < 40:
+    if len(beats) < 16 or duration < 40:
         return []
-    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13, hop_length=hop)
-    feats = librosa.util.sync(np.vstack([librosa.util.normalize(mfcc, axis=1), chroma]), beat_frames, aggregate=np.mean)
+    feats = dsp.beat_sync(np.vstack([(mfcc - mfcc.mean(axis=1, keepdims=True)) / (mfcc.std(axis=1, keepdims=True) + 1e-9), chroma]), beats)
     k = int(np.clip(round(duration / 22), 4, 10))
-    bounds = librosa.segment.agglomerative(feats, k)
-    bound_frames = beat_frames[np.clip(bounds, 0, len(beat_frames) - 1)]
-    times = librosa.frames_to_time(np.append(bound_frames, len(y) // hop), sr=sr, hop_length=hop)
-    times[0] = 0.0
-    times[-1] = duration
+    bidx = dsp.segment_boundaries(feats, k)
+    edges = np.unique(np.concatenate([[0], beats, [mfcc.shape[1]]]))
+    starts = [0.0] + [float(edges[min(b + 1, len(edges) - 1)] * hop / sr) for b in bidx] + [duration]
     secs = []
-    for a, b in zip(times[:-1], times[1:]):
-        if b - a < 4:
+    pending = None
+    for a, b in zip(starts[:-1], starts[1:]):
+        a = pending if pending is not None else a
+        if b - a < 4 and b < duration:
+            pending = a  # too short: merge into the next section
             continue
+        pending = None
         fa, fb = int(a * sr / hop), int(b * sr / hop)
-        seg = rms_db_frames[fa:fb]
+        seg = rms_db[fa:fb]
         secs.append({"start": round(float(a), 1), "end": round(float(b), 1), "mean_db": round(float(seg.mean()), 1) if len(seg) else None})
     if not secs:
         return []
+    if len(secs) > 1 and secs[-1]["end"] - secs[-1]["start"] < 4:  # fold a tiny tail into the last real section
+        secs[-2]["end"] = secs[-1]["end"]
+        secs.pop()
     dbs = np.array([s["mean_db"] for s in secs])
     lo, hi = np.percentile(dbs, 33), np.percentile(dbs, 66)
     for i, s in enumerate(secs):
@@ -197,63 +201,94 @@ def _sections(y, sr, chroma, beat_frames, duration: float, rms_db_frames: np.nda
     return secs
 
 
-def analyze(source: str) -> dict:
-    import librosa
+def load_audio(source: str) -> tuple[np.ndarray, int]:
+    """Decode to 16 kHz mono float32. ffmpeg streams straight to raw PCM (a few MB)."""
+    import shutil
+    import subprocess
 
     path, is_temp = resolve_source(source)
     try:
-        y, sr = librosa.load(path, sr=ANALYSIS_SR, mono=True, duration=MAX_ANALYSIS_SECONDS)
+        if shutil.which("ffmpeg"):
+            r = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", path, "-t", str(MAX_ANALYSIS_SECONDS), "-ac", "1", "-ar", str(ANALYSIS_SR), "-f", "s16le", "-"],
+                capture_output=True, timeout=300,
+            )
+            if r.returncode == 0 and r.stdout:
+                return np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0, ANALYSIS_SR
+            raise ValueError("ffmpeg could not decode this file: " + r.stderr.decode(errors="ignore")[:200])
+        from scipy.io import wavfile
+
+        sr0, data = wavfile.read(path)  # fallback: WAV only
+        data = data.astype(np.float32)
+        data = data.mean(axis=1) if data.ndim > 1 else data
+        data /= max(1.0, float(np.abs(data).max()))
+        from scipy.signal import resample_poly
+
+        return resample_poly(data, ANALYSIS_SR, sr0).astype(np.float32)[: ANALYSIS_SR * MAX_ANALYSIS_SECONDS], ANALYSIS_SR
     finally:
         if is_temp:
             os.unlink(path)
+
+
+def analyze(source: str) -> dict:
+    y, sr = load_audio(source)
+    return analyze_signal(y, sr)
+
+
+def analyze_signal(y: np.ndarray, sr: int) -> dict:
+    """Numpy/scipy-only analysis; one STFT is reused for every feature (fits a 512 MB server)."""
+    import gc
+
+    from . import dsp
+
     if y.size < sr * 3:
         raise ValueError("Audio shorter than 3 seconds; need a real song excerpt")
     duration = float(len(y) / sr)
-    hop = 512
+    hop = dsp.HOP
+
+    S = dsp.stft_mag(y)
+    P = S * S
+    freqs = np.linspace(0, sr / 2, S.shape[0])
+    mdb = dsp.mel_db(P, sr, 64)
 
     # --- rhythm
-    onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
-    tempo, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=hop)
-    tempo = float(np.atleast_1d(tempo)[0])
-    onsets = librosa.onset.onset_detect(onset_envelope=onset_env, sr=sr, hop_length=hop)
-    beat_times = librosa.frames_to_time(beats, sr=sr, hop_length=hop)
+    onset_env = dsp.onset_envelope(mdb)
+    tempo, beats = dsp.tempo_and_beats(onset_env, sr, hop)
+    onsets, _ = __import__("scipy.signal", fromlist=["find_peaks"]).find_peaks(onset_env, height=onset_env.mean() + 0.8 * onset_env.std(), distance=3)
+    beat_times = beats * hop / sr
     ibi = np.diff(beat_times)
     steadiness = float(1 - np.clip(np.std(ibi) / (np.mean(ibi) + 1e-9), 0, 1)) if len(ibi) > 4 else None
-    # swing: compare on/off-beat 8th spacing via onsets between beats
-    pulse = librosa.beat.plp(onset_envelope=onset_env, sr=sr, hop_length=hop)
+    pulse = float(np.clip(np.mean(onset_env[beats]) / (onset_env.mean() + 1e-9) / 4, 0, 1)) if len(beats) else 0.0
 
     # --- harmony
-    ex = int(90 * sr)
-    mid = max(0, (len(y) - ex) // 2)
-    y_ex = y[mid : mid + ex]
-    y_harm_ex, y_perc_ex = librosa.effects.hpss(y_ex)
-    perc_ratio_ex = float((y_perc_ex**2).sum() / ((y_ex**2).sum() + 1e-12))
-    y_harm = librosa.effects.harmonic(y, margin=1.0)
-    chroma = librosa.feature.chroma_stft(y=y_harm, sr=sr, hop_length=hop, tuning=librosa.estimate_tuning(y=y_ex, sr=sr))
+    chroma = dsp.chroma(S, sr)
     key = _estimate_key(chroma.mean(axis=1))
-    chroma_sync = librosa.util.sync(chroma, beats, aggregate=np.median) if len(beats) > 8 else chroma[:, ::20]
+    chroma_sync = dsp.beat_sync(chroma, beats, "median") if len(beats) > 8 else chroma[:, ::20]
     chords = _chords(chroma_sync, key)
 
+    perc_ratio = dsp.percussive_ratio(S, 20.0, sr, hop)
+
     # --- loudness / dynamics
-    rms = librosa.feature.rms(y=y, hop_length=hop)[0]
-    rms_db = librosa.amplitude_to_db(rms + 1e-9, ref=np.max)
+    rms_db = 10 * np.log10(P.sum(axis=0) + 1e-9)
+    rms_db = rms_db - rms_db.max()
     dyn_range = float(np.percentile(rms_db, 95) - np.percentile(rms_db, 10))
 
     # --- timbre
-    S = np.abs(librosa.stft(y, n_fft=2048, hop_length=hop)) ** 2
-    freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
-    total = S.sum() + 1e-12
+    total = P.sum() + 1e-12
     bands = {
-        "sub_bass_<80Hz": S[freqs < 80].sum() / total,
-        "bass_80-250Hz": S[(freqs >= 80) & (freqs < 250)].sum() / total,
-        "low_mid_250-1k": S[(freqs >= 250) & (freqs < 1000)].sum() / total,
-        "mid_1k-4k": S[(freqs >= 1000) & (freqs < 4000)].sum() / total,
-        "high_4k+": S[freqs >= 4000].sum() / total,
+        "sub_bass_<80Hz": P[freqs < 80].sum() / total,
+        "bass_80-250Hz": P[(freqs >= 80) & (freqs < 250)].sum() / total,
+        "low_mid_250-1k": P[(freqs >= 250) & (freqs < 1000)].sum() / total,
+        "mid_1k-4k": P[(freqs >= 1000) & (freqs < 4000)].sum() / total,
+        "high_4k+": P[freqs >= 4000].sum() / total,
     }
-    centroid = float(librosa.feature.spectral_centroid(S=np.sqrt(S), sr=sr).mean())
-    flatness = float(librosa.feature.spectral_flatness(S=np.sqrt(S)).mean())
-    perc_ratio = perc_ratio_ex
-    zcr = float(librosa.feature.zero_crossing_rate(y, hop_length=hop).mean())
+    centroid = float(((freqs[:, None] * S).sum(axis=0) / (S.sum(axis=0) + 1e-9)).mean())
+    flatness = float((np.exp(np.log(S + 1e-10).mean(axis=0)) / (S.mean(axis=0) + 1e-10)).mean())
+    zcr = float(np.mean(np.abs(np.diff(np.signbit(y).astype(np.int8)))))
+    mfcc = dsp.mfcc_from_mel_db(mdb)
+    sections = _sections(mfcc, chroma, beats, duration, rms_db, hop, sr)
+    del S, P, mdb, chroma
+    gc.collect()
 
     features = {
         "duration_sec": round(duration, 1),
@@ -263,7 +298,7 @@ def analyze(source: str) -> dict:
         "tempo_note": "Beat trackers often lock to half/double time; judge by feel using the alternatives.",
         "beat_steadiness": round(steadiness, 2) if steadiness is not None else None,
         "onsets_per_second": round(len(onsets) / duration, 2),
-        "pulse_clarity": round(float(np.mean(pulse)), 2),
+        "pulse_clarity": round(pulse, 2),
         "time_signature": _time_signature(onset_env, beats),
         "key": {k: v for k, v in key.items() if k != "tonic_index"},
         "harmony": chords,
@@ -278,7 +313,7 @@ def analyze(source: str) -> dict:
             "zero_crossing_rate": round(zcr, 3),
             "band_energy_share": {k: round(float(v), 3) for k, v in bands.items()},
         },
-        "sections": _sections(y, sr, chroma, beats, duration, rms_db, hop),
+        "sections": sections,
     }
     return to_builtin(features)
 

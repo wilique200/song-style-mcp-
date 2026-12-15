@@ -15,36 +15,36 @@ import numpy as np
 
 
 def make_sheet(source: str, features: dict | None = None, out_path: str | None = None, max_seconds: int = 300) -> str:
-    import librosa
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.ticker import FuncFormatter
 
-    from .analysis import ANALYSIS_SR, NOTE_NAMES, analyze, resolve_source
+    from . import dsp
+    from .analysis import NOTE_NAMES, analyze, load_audio
 
+    y, sr = load_audio(source)
     if features is None:
-        features = analyze(source)
-    path, is_temp = resolve_source(source)
-    try:
-        y, sr = librosa.load(path, sr=ANALYSIS_SR, mono=True, duration=max_seconds)
-    finally:
-        if is_temp:
-            os.unlink(path)
+        from .analysis import analyze_signal
 
-    hop = 512
+        features = analyze_signal(y, sr)
+    hop = dsp.HOP
     dur = len(y) / sr
     fmt = FuncFormatter(lambda s, _: f"{int(s // 60)}:{int(s % 60):02d}")
-    S = librosa.feature.melspectrogram(y=y, sr=sr, n_mels=128, fmax=10000, hop_length=hop)
-    Sdb = librosa.power_to_db(S, ref=np.max)
-    chroma = librosa.feature.chroma_stft(y=y, sr=sr, hop_length=hop)
-    stft = np.abs(librosa.stft(y, n_fft=2048, hop_length=hop)) ** 2
-    freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
+    S = dsp.stft_mag(y)
+    P = S * S
+    del y
+    freqs = np.linspace(0, sr / 2, S.shape[0])
+    FMAX = sr / 2
+    Sdb = dsp.mel_db(P, sr, 128, FMAX) - 0.0
+    Sdb = Sdb - Sdb.max()
+    chroma = dsp.chroma(S, sr)
+    t_frames = np.arange(S.shape[1]) * hop / sr
+    onset = dsp.onset_envelope(Sdb)
+    rms = 10 * np.log10(P.sum(axis=0) + 1e-9)
+    rms = rms - rms.max()
     bands = {"sub <80Hz": (0, 80), "bass 80-250": (80, 250), "low-mid 250-1k": (250, 1000), "mid 1-4k": (1000, 4000), "high 4k+": (4000, sr / 2)}
-    t_frames = librosa.frames_to_time(np.arange(stft.shape[1]), sr=sr, hop_length=hop)
-    onset = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
-    rms = librosa.amplitude_to_db(librosa.feature.rms(y=y, hop_length=hop)[0] + 1e-9, ref=np.max)
 
     fig, ax = plt.subplots(4, 1, figsize=(14, 11), sharex=True, gridspec_kw={"height_ratios": [4, 1.6, 2, 1.6]})
     k = features["key"]["label"]
@@ -53,8 +53,8 @@ def make_sheet(source: str, features: dict | None = None, out_path: str | None =
                  f"{k}  |  {features['time_signature']['guess']}  |  loop: {prog}  |  {int(dur // 60)}:{int(dur % 60):02d}", fontsize=12)
 
     im = ax[0].imshow(Sdb, aspect="auto", origin="lower", extent=[0, dur, 0, 128], cmap="magma", vmin=-70, vmax=0)
-    mel_f = librosa.mel_frequencies(n_mels=128, fmax=10000)
-    ticks = [f for f in (100, 250, 500, 1000, 2000, 4000, 8000) if f < mel_f[-1]]
+    mel_f = dsp.mel_centers(128, FMAX)
+    ticks = [f for f in (100, 250, 500, 1000, 2000, 4000, 7000) if f < mel_f[-1]]
     ax[0].set_yticks([int(np.searchsorted(mel_f, f)) for f in ticks])
     ax[0].set_yticklabels([f"{f/1000:g}k" if f >= 1000 else str(f) for f in ticks])
     ax[0].set_ylabel("Hz (mel scale)")
@@ -65,19 +65,20 @@ def make_sheet(source: str, features: dict | None = None, out_path: str | None =
     ax[1].set_yticklabels(NOTE_NAMES, fontsize=7)
     ax[1].set_ylabel("pitch class")
 
-    band_pw = {n: stft[(freqs >= lo) & (freqs < hi)].sum(axis=0) + 1e-12 for n, (lo, hi) in bands.items()}
+    band_pw = {n: P[(freqs >= lo) & (freqs < hi)].sum(axis=0) + 1e-12 for n, (lo, hi) in bands.items()}
     common_ref = max(v.max() for v in band_pw.values())  # one shared reference so bands are comparable
+    win = max(1, int(1.0 * sr / hop))
     for name, pw in band_pw.items():
-        e = librosa.power_to_db(pw, ref=common_ref)
-        win = max(1, int(1.0 * sr / hop))
+        e = 10 * np.log10(pw / common_ref)
         ax[2].plot(t_frames, np.convolve(e, np.ones(win) / win, mode="same"), label=name, lw=1.2)
     ax[2].legend(ncol=5, fontsize=7, loc="lower center")
     ax[2].set_ylabel("band dB (shared ref)")
     ax[2].set_ylim(-70, 3)
 
-    ax[3].plot(t_frames, onset / (onset.max() + 1e-9), lw=0.6, color="tab:orange", label="onset strength")
+    ax[3].plot(t_frames, onset / (onset.max() + 1e-9), lw=0.6, color="tab:orange")
     ax2 = ax[3].twinx()
-    ax2.plot(t_frames[: len(rms)], rms, lw=1.0, color="tab:blue", label="loudness dB")
+    ax2.plot(t_frames, rms, lw=1.0, color="tab:blue")
+    ax2.set_ylim(-60, 2)
     ax[3].set_ylabel("onsets")
     ax[3].xaxis.set_major_formatter(fmt)
     ax[3].set_xlabel("time")
